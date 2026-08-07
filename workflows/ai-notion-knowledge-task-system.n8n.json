@@ -1,0 +1,124 @@
+{
+  "name": "AI Notion Knowledge & Task System",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "meeting-ended",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "name": "Webhook - Meeting Ended",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "notes": "Triggered by the meeting/transcription source (e.g. Zoom, Google Meet + Fireflies, or a Calendar automation) when a meeting transcript becomes available."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json[\"transcript\"]}}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "name": "IF - Has Transcript",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env[\"MEETING_API_BASE_URL\"]}}/api/v1/meetings/ingest",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-API-Key", "value": "={{$env[\"MEETING_API_KEY\"]}}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"external_meeting_id\": $json[\"meeting_id\"], \"title\": $json[\"title\"], \"attendees\": $json[\"attendees\"], \"transcript\": $json[\"transcript\"], \"require_approval\": true } }}",
+        "options": { "timeout": 30000 }
+      },
+      "name": "HTTP Request - Ingest Meeting",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 220],
+      "notes": "Calls the FastAPI /api/v1/meetings/ingest endpoint, which runs the full AI summary -> Notion -> (approval) -> Asana/Jira -> Slack pipeline server-side."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            { "value1": "={{$json[\"statusCode\"]}}", "operation": "notEqual", "value2": 202 }
+          ]
+        }
+      },
+      "name": "IF - Ingest Failed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [900, 220]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "channel": "#automation-alerts",
+        "text": "=Meeting ingestion failed for {{$json[\"title\"]}} — check the API logs."
+      },
+      "name": "Slack - Alert On Failure",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1120, 140],
+      "notes": "Human-in-the-loop safety net: an engineer is alerted if the automated pipeline fails, rather than the meeting silently disappearing."
+    },
+    {
+      "parameters": {},
+      "name": "No Op - Success",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "channel": "#automation-alerts",
+        "text": "=Meeting webhook received with no transcript — skipping. Payload: {{JSON.stringify($json)}}"
+      },
+      "name": "Slack - Alert No Transcript",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [460, 460]
+    }
+  ],
+  "connections": {
+    "Webhook - Meeting Ended": {
+      "main": [[{ "node": "IF - Has Transcript", "type": "main", "index": 0 }]]
+    },
+    "IF - Has Transcript": {
+      "main": [
+        [{ "node": "HTTP Request - Ingest Meeting", "type": "main", "index": 0 }],
+        [{ "node": "Slack - Alert No Transcript", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP Request - Ingest Meeting": {
+      "main": [[{ "node": "IF - Ingest Failed", "type": "main", "index": 0 }]]
+    },
+    "IF - Ingest Failed": {
+      "main": [
+        [{ "node": "Slack - Alert On Failure", "type": "main", "index": 0 }],
+        [{ "node": "No Op - Success", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "notes": "This workflow only handles the inbound trigger and hands the heavy lifting (LLM analysis, Notion, Asana/Jira, Slack Block Kit approval buttons) to the FastAPI service. The Slack Approve/Reject interaction is handled directly by the API's /api/v1/interactions/slack endpoint (Slack calls it via its own Interactivity Request URL, configured in the Slack app, not through n8n) so that the signed approval token never passes through a third system. No credentials are stored in this export; all secrets are referenced via n8n credentials or environment variables."
+}
